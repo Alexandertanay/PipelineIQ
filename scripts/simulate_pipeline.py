@@ -1,132 +1,143 @@
 
 import requests
-
 from datetime import datetime, timedelta, timezone
-
+import time
 
 API_URL = "http://127.0.0.1:8000/api/v1/telemetry/jobs"
 
-BASE_TIME = datetime.now(timezone.utc)
-
-RUN_ID = "local-run-001"
-
-JOBS = [
+PIPELINE_JOBS = [
     {
-        "id": "job-001",
-        "name": "Source Checkout",
-        "queue": 2,
+        "job_name": "Source Checkout",
         "duration": 10,
-        "offset": 0,
-        "cpu": 12,
-        "memory": 120,
-        "cache": True
+        "queue_time": 2,
+        "status": "success",
+        "cpu_usage": 12.5,
+        "memory_usage": 18.0,
     },
     {
-        "id": "job-002",
-        "name": "Backend Build",
-        "queue": 4,
+        "job_name": "Backend Build",
         "duration": 45,
-        "offset": 12,
-        "cpu": 68,
-        "memory": 450,
-        "cache": False
+        "queue_time": 4,
+        "status": "success",
+        "cpu_usage": 65.2,
+        "memory_usage": 52.0,
     },
     {
-        "id": "job-003",
-        "name": "Frontend Build",
-        "queue": 3,
+        "job_name": "Frontend Build",
         "duration": 35,
-        "offset": 12,
-        "cpu": 54,
-        "memory": 380,
-        "cache": True
+        "queue_time": 3,
+        "status": "success",
+        "cpu_usage": 48.5,
+        "memory_usage": 42.0,
     },
     {
-        "id": "job-004",
-        "name": "Automated Tests",
-        "queue": 5,
+        "job_name": "Automated Tests",
         "duration": 60,
-        "offset": 60,
-        "cpu": 82,
-        "memory": 620,
-        "cache": False
+        "queue_time": 5,
+        "status": "success",
+        "cpu_usage": 78.0,
+        "memory_usage": 68.0,
     },
     {
-        "id": "job-005",
-        "name": "Security Scan",
-        "queue": 2,
+        "job_name": "Security Scan",
         "duration": 25,
-        "offset": 60,
-        "cpu": 45,
-        "memory": 300,
-        "cache": True
-    }
+        "queue_time": 2,
+        "status": "success",
+        "cpu_usage": 35.0,
+        "memory_usage": 30.0,
+    },
 ]
 
 
-def send_job(job):
-
-    queued_at = BASE_TIME + timedelta(
-        seconds=job["offset"]
-    )
-
-    started_at = queued_at + timedelta(
-        seconds=job["queue"]
-    )
-
-    completed_at = started_at + timedelta(
-        seconds=job["duration"]
-    )
+def send_job(job, index):
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(seconds=job["duration"])
 
     payload = {
-        "platform": "local",
-        "repository": "PipelineIQ/demo-application",
-
-        "run_id": RUN_ID,
-        "job_id": job["id"],
-        "job_name": job["name"],
-
-        "status": "success",
-
-        "queued_at": queued_at.isoformat(),
-        "started_at": started_at.isoformat(),
-        "completed_at": completed_at.isoformat(),
-
-        "runner_name": "local-runner",
-
-        "cpu_avg_percent": job["cpu"],
-        "memory_peak_mb": job["memory"],
-
-        "cache_hit": job["cache"]
+        "job_name": job["job_name"],
+        "platform": "simulation",
+        "status": job["status"],
+        "runner": "pipelineiq-local-runner",
+        "start_time": start_time.isoformat(),
+        "end_time": end_time.isoformat(),
+        "duration": float(job["duration"]),
+        "queue_time": float(job["queue_time"]),
+        "cpu_usage": float(job["cpu_usage"]),
+        "memory_usage": float(job["memory_usage"]),
+        "cache_hit": False,
     }
 
-    response = requests.post(
-        API_URL,
-        json=payload,
-        timeout=10
-    )
+    print(f"\n[{index}/5] Sending: {job['job_name']}")
 
-    response.raise_for_status()
+    try:
+        response = requests.post(
+            API_URL,
+            json=payload,
+            timeout=10
+        )
 
-    result = response.json()
+        print("Status:", response.status_code)
 
-    print(
-        f"[SUCCESS] {job['name']} | "
-        f"Duration: {result['duration_seconds']} sec | "
-        f"Queue: {result['queue_seconds']} sec"
-    )
+        if response.ok:
+            print("Result: Successfully recorded")
+            return True
+
+        print("API Error:", response.text)
+        return False
+
+    except requests.exceptions.RequestException as error:
+        print("Connection Error:", error)
+        return False
 
 
 def main():
+    print("=" * 50)
+    print("        PIPELINEIQ TELEMETRY SIMULATOR")
+    print("=" * 50)
 
-    print("\nPipelineIQ Telemetry Simulator")
-    print("=" * 45)
+    try:
+        health = requests.get(
+            "http://127.0.0.1:8000/health",
+            timeout=5
+        )
+        health.raise_for_status()
+        print("\nBackend connection: OK")
 
-    for job in JOBS:
-        send_job(job)
+    except requests.exceptions.RequestException as error:
+        print("\nBackend is not reachable.")
+        print("Start FastAPI before running this script.")
+        print("Error:", error)
+        return
 
-    print("\nAll telemetry events submitted.")
+    successful = 0
+
+    for index, job in enumerate(PIPELINE_JOBS, start=1):
+        if send_job(job, index):
+            successful += 1
+
+        time.sleep(0.3)
+
+    print("\n" + "=" * 50)
+    print("SIMULATION COMPLETED")
+    print(f"Successfully uploaded: {successful}/5")
+    print(f"Failed uploads: {5 - successful}")
+    print("=" * 50)
+
+    if successful:
+        try:
+            response = requests.get(
+                "http://127.0.0.1:8000/api/v1/telemetry/jobs",
+                timeout=5
+            )
+            response.raise_for_status()
+
+            data = response.json()
+            print("\nTotal jobs in database:", data.get("total", 0))
+
+        except requests.exceptions.RequestException as error:
+            print("\nCould not verify database records:", error)
 
 
 if __name__ == "__main__":
     main()
+

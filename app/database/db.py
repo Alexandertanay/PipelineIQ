@@ -1,121 +1,80 @@
 
 import sqlite3
-from pathlib import Path
+import os
+from datetime import datetime
 
-BASE_DIR = Path(__file__).resolve().parents[2]
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "pipelineiq.db"
+DATABASE_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "pipelineiq.db"
+)
 
 
 def get_connection():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-    connection = sqlite3.connect(DB_PATH)
+    connection = sqlite3.connect(DATABASE_PATH)
     connection.row_factory = sqlite3.Row
-
     return connection
 
 
 def init_db():
     with get_connection() as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS job_telemetry (
+            CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                platform TEXT NOT NULL,
-                repository TEXT NOT NULL,
-
-                run_id TEXT NOT NULL,
-                job_id TEXT NOT NULL,
                 job_name TEXT NOT NULL,
-
+                platform TEXT,
                 status TEXT NOT NULL,
-
-                queued_at TEXT,
-                started_at TEXT NOT NULL,
-                completed_at TEXT,
-
-                duration_seconds REAL,
-                queue_seconds REAL,
-
-                runner_name TEXT,
-
-                cpu_avg_percent REAL,
-                memory_peak_mb REAL,
-
-                cache_hit INTEGER,
-
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-
-                UNIQUE(platform, run_id, job_id)
+                runner TEXT,
+                start_time TEXT,
+                end_time TEXT,
+                duration REAL,
+                queue_time REAL,
+                cpu_usage REAL,
+                memory_usage REAL,
+                cache_hit BOOLEAN DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
         conn.commit()
 
 
-def insert_job(job):
+def insert_job(job_data):
     with get_connection() as conn:
         conn.execute("""
-            INSERT INTO job_telemetry (
-                platform,
-                repository,
-                run_id,
-                job_id,
+            INSERT INTO jobs (
                 job_name,
+                platform,
                 status,
-                queued_at,
-                started_at,
-                completed_at,
-                duration_seconds,
-                queue_seconds,
-                runner_name,
-                cpu_avg_percent,
-                memory_peak_mb,
+                runner,
+                start_time,
+                end_time,
+                duration,
+                queue_time,
+                cpu_usage,
+                memory_usage,
                 cache_hit
             )
-            VALUES (
-                :platform,
-                :repository,
-                :run_id,
-                :job_id,
-                :job_name,
-                :status,
-                :queued_at,
-                :started_at,
-                :completed_at,
-                :duration_seconds,
-                :queue_seconds,
-                :runner_name,
-                :cpu_avg_percent,
-                :memory_peak_mb,
-                :cache_hit
-            )
-            ON CONFLICT(platform, run_id, job_id)
-            DO UPDATE SET
-                status = excluded.status,
-                queued_at = excluded.queued_at,
-                started_at = excluded.started_at,
-                completed_at = excluded.completed_at,
-                duration_seconds = excluded.duration_seconds,
-                queue_seconds = excluded.queue_seconds,
-                runner_name = excluded.runner_name,
-                cpu_avg_percent = excluded.cpu_avg_percent,
-                memory_peak_mb = excluded.memory_peak_mb,
-                cache_hit = excluded.cache_hit
-        """, job)
-
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            job_data.get("job_name"),
+            job_data.get("platform"),
+            job_data.get("status"),
+            job_data.get("runner"),
+            job_data.get("start_time"),
+            job_data.get("end_time"),
+            job_data.get("duration"),
+            job_data.get("queue_time"),
+            job_data.get("cpu_usage"),
+            job_data.get("memory_usage"),
+            job_data.get("cache_hit", False),
+        ))
         conn.commit()
 
 
-def get_jobs(limit=100):
+def get_all_jobs():
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT *
-            FROM job_telemetry
-            ORDER BY id DESC
-            LIMIT ?
-        """, (limit,)).fetchall()
+            SELECT * FROM jobs ORDER BY id DESC
+        """).fetchall()
 
         return [dict(row) for row in rows]
 
@@ -125,37 +84,28 @@ def get_summary():
         row = conn.execute("""
             SELECT
                 COUNT(*) AS total_jobs,
-
-                SUM(
-                    CASE WHEN completed_at IS NOT NULL
-                    THEN 1 ELSE 0 END
-                ) AS completed_jobs,
-
-                SUM(
-                    CASE WHEN status = 'success'
-                    THEN 1 ELSE 0 END
-                ) AS successful_jobs,
-
-                SUM(
-                    CASE WHEN status = 'failure'
-                    THEN 1 ELSE 0 END
-                ) AS failed_jobs,
-
-                AVG(duration_seconds) AS avg_duration_seconds,
-
-                AVG(queue_seconds) AS avg_queue_seconds
-
-            FROM job_telemetry
+                SUM(CASE WHEN LOWER(status) IN
+                    ('success', 'passed', 'completed')
+                    THEN 1 ELSE 0 END) AS successful_jobs,
+                SUM(CASE WHEN LOWER(status) IN
+                    ('failed', 'failure', 'error')
+                    THEN 1 ELSE 0 END) AS failed_jobs,
+                AVG(duration) AS avg_duration,
+                AVG(queue_time) AS avg_queue_time
+            FROM jobs
         """).fetchone()
 
         result = dict(row)
 
-        total = result["total_jobs"] or 0
-        successful = result["successful_jobs"] or 0
+        for key, value in result.items():
+            if value is None:
+                result[key] = 0
 
-        result["success_rate_percent"] = (
-            round(successful / total * 100, 2)
+        total = result["total_jobs"]
+        result["success_rate"] = (
+            result["successful_jobs"] / total * 100
             if total else 0
         )
 
         return result
+
