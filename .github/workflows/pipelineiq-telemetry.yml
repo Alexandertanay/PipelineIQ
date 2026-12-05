@@ -1,0 +1,116 @@
+
+name: PipelineIQ - CI/CD Telemetry
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  pipeline:
+    name: PipelineIQ Demo Pipeline
+    runs-on: [self-hosted, Windows, X64]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Record Pipeline Start
+        id: timing
+        shell: pwsh
+        run: |
+          $start = [DateTimeOffset]::UtcNow.ToString("o")
+          "start_time=$start" >> $env:GITHUB_OUTPUT
+          Write-Host "Pipeline started at $start"
+
+      - name: Source Checkout Verification
+        shell: pwsh
+        run: |
+          Write-Host "Verifying PipelineIQ source files"
+          if (!(Test-Path "app/main.py")) {
+            throw "Backend source file missing"
+          }
+
+      - name: Backend Build Verification
+        shell: pwsh
+        run: |
+          Write-Host "Checking Python environment"
+          python --version
+          python -m compileall app
+
+      - name: Frontend Build Verification
+        shell: pwsh
+        run: |
+          Write-Host "Checking frontend dependencies"
+          if (!(Test-Path "frontend/package.json")) {
+            throw "Frontend package.json missing"
+          }
+          npm --version
+
+      - name: Automated Tests
+        shell: pwsh
+        run: |
+          Write-Host "Testing PipelineIQ backend health"
+          $response = Invoke-RestMethod `
+            -Uri "http://127.0.0.1:8000/health" `
+            -Method Get
+
+          if ($response.status -ne "healthy") {
+            throw "Backend health check failed"
+          }
+
+          Write-Host "Backend health check passed"
+
+      - name: Send Telemetry to PipelineIQ
+        if: always()
+        shell: pwsh
+        env:
+          JOB_STATUS: ${{ job.status }}
+          PIPELINE_START: ${{ steps.timing.outputs.start_time }}
+          RUNNER_NAME: ${{ runner.name }}
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          $end = [DateTimeOffset]::UtcNow
+          $start = $null
+
+          if ($env:PIPELINE_START) {
+            $start = [DateTimeOffset]::Parse($env:PIPELINE_START)
+          } else {
+            $start = $end
+          }
+
+          $duration = [Math]::Max(
+            0,
+            ($end - $start).TotalSeconds
+          )
+
+          $payload = @{
+            job_name = "PipelineIQ Demo Pipeline"
+            platform = "github-actions"
+            status = $env:JOB_STATUS
+            runner = $env:RUNNER_NAME
+            start_time = $start.ToString("o")
+            end_time = $end.ToString("o")
+            duration = [double]$duration
+            queue_time = 0.0
+            cache_hit = $false
+          }
+
+          Write-Host "Sending telemetry:"
+          $payload | ConvertTo-Json
+
+          try {
+            $response = Invoke-RestMethod `
+              -Uri "http://127.0.0.1:8000/api/v1/telemetry/jobs" `
+              -Method Post `
+              -ContentType "application/json" `
+              -Body ($payload | ConvertTo-Json)
+
+            Write-Host "PipelineIQ telemetry uploaded successfully"
+            $response | ConvertTo-Json -Depth 5
+          }
+          catch {
+            Write-Error "Failed to send telemetry: $_"
+            throw
+          }
