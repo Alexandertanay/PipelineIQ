@@ -18,14 +18,14 @@ jobs:
 
       - name: Record Pipeline Start
         id: timing
-        shell: pwsh
+        shell: powershell
         run: |
           $start = [DateTimeOffset]::UtcNow.ToString("o")
           "start_time=$start" >> $env:GITHUB_OUTPUT
           Write-Host "Pipeline started at $start"
 
       - name: Source Checkout Verification
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Verifying PipelineIQ source files"
           if (!(Test-Path "app/main.py")) {
@@ -33,14 +33,14 @@ jobs:
           }
 
       - name: Backend Build Verification
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Checking Python environment"
           python --version
           python -m compileall app
 
       - name: Frontend Build Verification
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Checking frontend dependencies"
           if (!(Test-Path "frontend/package.json")) {
@@ -49,7 +49,7 @@ jobs:
           npm --version
 
       - name: Automated Tests
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Testing PipelineIQ backend health"
           $response = Invoke-RestMethod `
