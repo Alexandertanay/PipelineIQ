@@ -10,48 +10,86 @@ on:
 jobs:
   pipeline:
     name: PipelineIQ Demo Pipeline
+
     runs-on: [self-hosted, Windows, X64]
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Record pipeline start time
       - name: Record Pipeline Start
         id: timing
         shell: powershell
         run: |
           $start = [DateTimeOffset]::UtcNow.ToString("o")
-          "start_time=$start" >> $env:GITHUB_OUTPUT
+          "start_time=$start" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Pipeline started at $start"
 
+      # 3. Verify source files
       - name: Source Checkout Verification
         shell: powershell
         run: |
-          Write-Host "Verifying PipelineIQ source files"
+          Write-Host "Checking PipelineIQ source files"
+
           if (!(Test-Path "app/main.py")) {
             throw "Backend source file missing"
           }
 
+          if (!(Test-Path "frontend/package.json")) {
+            throw "Frontend package.json missing"
+          }
+
+          Write-Host "Source files verified"
+
+      # 4. Backend build verification
       - name: Backend Build Verification
         shell: powershell
         run: |
           Write-Host "Checking Python environment"
+
           python --version
           python -m compileall app
 
+          if ($LASTEXITCODE -ne 0) {
+            throw "Backend compilation failed"
+          }
+
+          Write-Host "Backend verification passed"
+
+      # 5. Frontend verification
       - name: Frontend Build Verification
         shell: powershell
         run: |
-          Write-Host "Checking frontend dependencies"
-          if (!(Test-Path "frontend/package.json")) {
-            throw "Frontend package.json missing"
-          }
+          Write-Host "Checking frontend environment"
+
+          node --version
           npm --version
 
-      - name: Automated Tests
+          if (!(Test-Path "frontend/node_modules")) {
+            Write-Host "Frontend dependencies are not installed; installing them"
+            npm --prefix frontend ci
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Frontend dependency installation failed"
+            }
+          }
+
+          npm --prefix frontend run build
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frontend build failed"
+          }
+
+          Write-Host "Frontend build passed"
+
+      # 6. Backend health test
+      - name: Backend Health Test
         shell: powershell
         run: |
-          Write-Host "Testing PipelineIQ backend health"
+          Write-Host "Testing PipelineIQ backend"
+
           $response = Invoke-RestMethod `
             -Uri "http://127.0.0.1:8000/health" `
             -Method Get
@@ -62,21 +100,21 @@ jobs:
 
           Write-Host "Backend health check passed"
 
+      # 7. Send telemetry even if a previous step fails
       - name: Send Telemetry to PipelineIQ
         if: always()
-        shell: pwsh
+        shell: powershell
         env:
           JOB_STATUS: ${{ job.status }}
           PIPELINE_START: ${{ steps.timing.outputs.start_time }}
           RUNNER_NAME: ${{ runner.name }}
-          RUNNER_OS: ${{ runner.os }}
         run: |
           $end = [DateTimeOffset]::UtcNow
-          $start = $null
 
           if ($env:PIPELINE_START) {
             $start = [DateTimeOffset]::Parse($env:PIPELINE_START)
-          } else {
+          }
+          else {
             $start = $end
           }
 
@@ -97,20 +135,22 @@ jobs:
             cache_hit = $false
           }
 
-          Write-Host "Sending telemetry:"
-          $payload | ConvertTo-Json
+          $json = $payload | ConvertTo-Json -Depth 5
+
+          Write-Host "Sending telemetry to PipelineIQ"
+          Write-Host $json
 
           try {
             $response = Invoke-RestMethod `
               -Uri "http://127.0.0.1:8000/api/v1/telemetry/jobs" `
               -Method Post `
               -ContentType "application/json" `
-              -Body ($payload | ConvertTo-Json)
+              -Body $json
 
-            Write-Host "PipelineIQ telemetry uploaded successfully"
+            Write-Host "Telemetry uploaded successfully"
             $response | ConvertTo-Json -Depth 5
           }
           catch {
-            Write-Error "Failed to send telemetry: $_"
+            Write-Error "Telemetry upload failed: $_"
             throw
           }
