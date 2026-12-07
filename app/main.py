@@ -1,29 +1,40 @@
 
+from typing import Any
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional
-import logging
+from pydantic import BaseModel, Field
 
+# Existing telemetry database functions
 from app.database.db import (
     init_db,
     insert_job,
     get_all_jobs,
-    get_summary,
+    get_summary
 )
 
-# --------------------------------------------------
-# APPLICATION CONFIGURATION
-# --------------------------------------------------
+# Scheduler database functions
+from app.database.scheduler_db import (
+    init_scheduler_db,
+    save_scheduler_run,
+    get_scheduler_runs,
+    get_scheduler_run
+)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("pipelineiq")
+# DAG and parallel scheduling engine
+from app.scheduler.parallel import simulate_parallel_schedule
+
+
+# --------------------------------------------------
+# APPLICATION INITIALIZATION
+# --------------------------------------------------
 
 app = FastAPI(
     title="PipelineIQ API",
-    description="Intelligent CI/CD Pipeline Monitoring and Optimization",
-    version="1.0.0",
+    description="CI/CD Pipeline Telemetry and Intelligent Scheduling Platform",
+    version="1.0.0"
 )
+
 
 # --------------------------------------------------
 # CORS CONFIGURATION
@@ -33,12 +44,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5173"
     ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # --------------------------------------------------
 # DATABASE INITIALIZATION
@@ -46,37 +58,35 @@ app.add_middleware(
 
 @app.on_event("startup")
 def startup_event():
-    try:
-        init_db()
-        logger.info("PipelineIQ database initialized successfully")
-    except Exception as exc:
-        logger.exception("Database initialization failed")
-        raise RuntimeError("Could not initialize PipelineIQ database") from exc
+    init_db()
+    init_scheduler_db()
 
 
 # --------------------------------------------------
-# TELEMETRY SCHEMA
+# REQUEST MODELS
 # --------------------------------------------------
 
 class JobTelemetry(BaseModel):
     job_name: str
-    platform: Optional[str] = "local"
+    platform: str
     status: str
-    runner: Optional[str] = "local-runner"
-
+    runner: str
     start_time: str
-    end_time: Optional[str] = None
+    end_time: str
+    duration: float
+    queue_time: float = 0.0
+    cpu_usage: float = 0.0
+    memory_usage: float = 0.0
+    cache_hit: bool = False
 
-    duration: Optional[float] = None
-    queue_time: Optional[float] = None
 
-    cpu_usage: Optional[float] = None
-    memory_usage: Optional[float] = None
-    cache_hit: Optional[bool] = False
+class SchedulerRequest(BaseModel):
+    tasks: list[dict[str, Any]]
+    workers: int = Field(default=2, ge=1, le=32)
 
 
 # --------------------------------------------------
-# BASIC ROUTES
+# GENERAL ROUTES
 # --------------------------------------------------
 
 @app.get("/")
@@ -84,83 +94,122 @@ def root():
     return {
         "message": "Welcome to PipelineIQ API",
         "version": "1.0.0",
-        "status": "running",
+        "status": "running"
     }
 
 
 @app.get("/health")
-def health():
+def health_check():
     return {
         "status": "healthy",
-        "service": "PipelineIQ",
+        "service": "PipelineIQ Backend"
     }
 
 
 # --------------------------------------------------
-# CREATE TELEMETRY JOB
+# TELEMETRY ROUTES
 # --------------------------------------------------
 
 @app.post("/api/v1/telemetry/jobs")
 def create_job(job: JobTelemetry):
+
     try:
-        job_data = job.model_dump()
-
-        insert_job(job_data)
-
-        logger.info("Telemetry received for job: %s", job.job_name)
+        insert_job(job.model_dump())
 
         return {
-            "message": "Job telemetry recorded successfully",
-            "job": job_data,
+            "success": True,
+            "message": "Job telemetry recorded successfully"
         }
 
-    except Exception as exc:
-        logger.exception("Failed to insert telemetry")
+    except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail="Failed to save job telemetry",
-        ) from exc
+            detail=f"Failed to save telemetry: {str(error)}"
+        )
 
-
-# --------------------------------------------------
-# GET ALL JOBS
-# --------------------------------------------------
 
 @app.get("/api/v1/telemetry/jobs")
-def read_jobs():
-    try:
-        jobs = get_all_jobs()
+def list_jobs():
+    return get_all_jobs()
 
-        return {
-            "total": len(jobs),
-            "jobs": jobs,
-        }
-
-    except Exception as exc:
-        logger.exception("Failed to retrieve jobs")
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to retrieve job telemetry",
-        ) from exc
-
-
-# --------------------------------------------------
-# GET PIPELINE SUMMARY
-# --------------------------------------------------
 
 @app.get("/api/v1/telemetry/summary")
-def read_summary():
+def telemetry_summary():
+    return get_summary()
+
+
+# --------------------------------------------------
+# DAG / PARALLEL SCHEDULER ROUTES
+# --------------------------------------------------
+
+@app.post("/api/v1/scheduler/run")
+def run_pipeline_scheduler(request: SchedulerRequest):
+
     try:
-        summary = get_summary()
+        result = simulate_parallel_schedule(
+            tasks=request.tasks,
+            workers=request.workers
+        )
+
+        run_id = save_scheduler_run(
+            workers=request.workers,
+            tasks=request.tasks,
+            result=result
+        )
 
         return {
-            "summary": summary,
+            "success": True,
+            "message": "Pipeline scheduling completed",
+            "run_id": run_id,
+            "workers": request.workers,
+            "tasks_count": len(request.tasks),
+            "makespan": result["makespan"],
+            "tasks_completed": result["tasks_completed"],
+            "execution_order": result["execution_order"],
+            "schedule": result["schedule"]
         }
 
-    except Exception as exc:
-        logger.exception("Failed to retrieve summary")
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail="Failed to retrieve pipeline summary",
-        ) from exc
+            detail=f"Scheduler execution failed: {str(error)}"
+        )
+
+
+# --------------------------------------------------
+# SCHEDULER HISTORY ROUTES
+# --------------------------------------------------
+
+@app.get("/api/v1/scheduler/runs")
+def list_scheduler_runs():
+
+    return {
+        "runs": get_scheduler_runs()
+    }
+
+
+@app.get("/api/v1/scheduler/runs/{run_id}")
+def read_scheduler_run(run_id: str):
+
+    result = get_scheduler_run(run_id)
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Scheduler run not found"
+        )
+
+    return result
+
+
+# --------------------------------------------------
+# END OF APPLICATION
+# --------------------------------------------------
+
 
