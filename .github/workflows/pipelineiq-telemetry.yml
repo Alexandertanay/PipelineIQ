@@ -10,15 +10,12 @@ on:
 jobs:
   pipeline:
     name: PipelineIQ Demo Pipeline
-
     runs-on: [self-hosted, Windows, X64]
 
     steps:
-      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Record pipeline start time
       - name: Record Pipeline Start
         id: timing
         shell: powershell
@@ -27,81 +24,58 @@ jobs:
           "start_time=$start" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Pipeline started at $start"
 
-      # 3. Verify source files
-      - name: Source Checkout Verification
+      - name: Run Instrumented Pipeline
         shell: powershell
+        env:
+          RUNNER_NAME: ${{ runner.name }}
         run: |
-          Write-Host "Checking PipelineIQ source files"
+          .\scripts\run-instrumented-pipeline.ps1
 
-          if (!(Test-Path "app/main.py")) {
-            throw "Backend source file missing"
+      - name: Upload Task-Level Telemetry
+        if: always()
+        shell: powershell
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUNNER_NAME: ${{ runner.name }}
+        run: |
+          $fileName = "pipelineiq-step-telemetry-$($env:RUN_ID)-$($env:RUN_ATTEMPT).json"
+          $telemetryFile = Join-Path $env:RUNNER_TEMP $fileName
+
+          if (!(Test-Path $telemetryFile)) {
+            throw "Task telemetry file not found: $telemetryFile"
           }
 
-          if (!(Test-Path "frontend/package.json")) {
-            throw "Frontend package.json missing"
-          }
+          $records = @(Get-Content $telemetryFile -Raw | ConvertFrom-Json)
 
-          Write-Host "Source files verified"
-
-      # 4. Backend build verification
-      - name: Backend Build Verification
-        shell: powershell
-        run: |
-          Write-Host "Checking Python environment"
-
-          python --version
-          python -m compileall app
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Backend compilation failed"
-          }
-
-          Write-Host "Backend verification passed"
-
-      # 5. Frontend verification
-      - name: Frontend Build Verification
-        shell: powershell
-        run: |
-          Write-Host "Checking frontend environment"
-
-          node --version
-          npm --version
-
-          if (!(Test-Path "frontend/node_modules")) {
-            Write-Host "Frontend dependencies are not installed; installing them"
-            npm --prefix frontend ci
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "Frontend dependency installation failed"
+          foreach ($record in $records) {
+            $payload = @{
+              run_id = [string]$record.run_id
+              run_attempt = [int]$record.run_attempt
+              task_id = [string]$record.task_id
+              task_name = [string]$record.task_name
+              status = [string]$record.status
+              runner = [string]$record.runner
+              start_time = [string]$record.start_time
+              end_time = [string]$record.end_time
+              duration = [double]$record.duration
             }
+
+            $json = $payload | ConvertTo-Json -Depth 5
+
+            Invoke-RestMethod `
+              -Uri "http://127.0.0.1:8000/api/v1/telemetry/steps/" `
+              -Method Post `
+              -ContentType "application/json" `
+              -Body $json `
+              -ErrorAction Stop
+
+            Write-Host "Uploaded telemetry for task: $($record.task_id)"
           }
 
-          npm --prefix frontend run build
+          Write-Host "Task-level telemetry upload completed."
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Frontend build failed"
-          }
-
-          Write-Host "Frontend build passed"
-
-      # 6. Backend health test
-      - name: Backend Health Test
-        shell: powershell
-        run: |
-          Write-Host "Testing PipelineIQ backend"
-
-          $response = Invoke-RestMethod `
-            -Uri "http://127.0.0.1:8000/health" `
-            -Method Get
-
-          if ($response.status -ne "healthy") {
-            throw "Backend health check failed"
-          }
-
-          Write-Host "Backend health check passed"
-
-      # 7. Send telemetry even if a previous step fails
-      - name: Send Telemetry to PipelineIQ
+      - name: Send Job-Level Telemetry
         if: always()
         shell: powershell
         env:
@@ -113,15 +87,11 @@ jobs:
 
           if ($env:PIPELINE_START) {
             $start = [DateTimeOffset]::Parse($env:PIPELINE_START)
-          }
-          else {
+          } else {
             $start = $end
           }
 
-          $duration = [Math]::Max(
-            0,
-            ($end - $start).TotalSeconds
-          )
+          $duration = [Math]::Max(0, ($end - $start).TotalSeconds)
 
           $payload = @{
             job_name = "PipelineIQ Demo Pipeline"
@@ -137,20 +107,18 @@ jobs:
 
           $json = $payload | ConvertTo-Json -Depth 5
 
-          Write-Host "Sending telemetry to PipelineIQ"
-          Write-Host $json
-
           try {
-            $response = Invoke-RestMethod `
+            Invoke-RestMethod `
               -Uri "http://127.0.0.1:8000/api/v1/telemetry/jobs" `
               -Method Post `
               -ContentType "application/json" `
-              -Body $json
+              -Body $json `
+              -ErrorAction Stop
 
-            Write-Host "Telemetry uploaded successfully"
-            $response | ConvertTo-Json -Depth 5
+            Write-Host "Job telemetry uploaded successfully."
           }
           catch {
-            Write-Error "Telemetry upload failed: $_"
+            Write-Error "Job telemetry upload failed: $_"
             throw
           }
+
