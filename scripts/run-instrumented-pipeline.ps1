@@ -1,27 +1,38 @@
 
 $ErrorActionPreference = "Stop"
 
-$script:records = @()
+# --------------------------------------------------
+# PIPELINEIQ - TASK LEVEL TELEMETRY INSTRUMENTATION
+# --------------------------------------------------
 
-$script:runId = if ($env:GITHUB_RUN_ID) {
-    $env:GITHUB_RUN_ID
-} else {
-    "local-" + [guid]::NewGuid().ToString()
+# GitHub metadata
+$script:runId = [string]$env:GITHUB_RUN_ID
+
+if ([string]::IsNullOrWhiteSpace($script:runId)) {
+    $script:runId = "local-" + [guid]::NewGuid().ToString()
 }
 
-$script:runAttempt = if ($env:GITHUB_RUN_ATTEMPT) {
-    [int]$env:GITHUB_RUN_ATTEMPT
-} else {
-    1
+$script:runAttempt = 1
+
+if (![string]::IsNullOrWhiteSpace($env:GITHUB_RUN_ATTEMPT)) {
+    $script:runAttempt = [int]$env:GITHUB_RUN_ATTEMPT
 }
 
-$script:runnerName = if ($env:RUNNER_NAME) {
-    $env:RUNNER_NAME
-} else {
-    $env:COMPUTERNAME
+$script:runnerName = [string]$env:RUNNER_NAME
+
+if ([string]::IsNullOrWhiteSpace($script:runnerName)) {
+    $script:runnerName = $env:COMPUTERNAME
 }
+
+# Strongly structured collection
+$script:records = New-Object 'System.Collections.Generic.List[object]'
+
+# --------------------------------------------------
+# TASK EXECUTION AND MEASUREMENT FUNCTION
+# --------------------------------------------------
 
 function Invoke-TelemetryTask {
+
     param(
         [string]$TaskId,
         [string]$TaskName,
@@ -30,139 +41,211 @@ function Invoke-TelemetryTask {
 
     $startTime = [DateTimeOffset]::UtcNow
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
     $status = "success"
     $errorMessage = $null
 
     Write-Host ""
-    Write-Host "========== $TaskName =========="
+    Write-Host "======================================"
+    Write-Host "Starting: $TaskName"
+    Write-Host "======================================"
 
     try {
-        & $Action
+        # Suppress command output from becoming function output.
+        & $Action | Out-Null
     }
     catch {
         $status = "failure"
         $errorMessage = $_.Exception.Message
-        Write-Host "Task failed: $errorMessage" -ForegroundColor Red
+
+        Write-Host "Task failed: $errorMessage"
     }
     finally {
         $stopwatch.Stop()
+
         $endTime = [DateTimeOffset]::UtcNow
 
-        $script:records += [PSCustomObject]@{
-            run_id     = $script:runId
-            run_attempt = $script:runAttempt
-            task_id    = $TaskId
-            task_name  = $TaskName
-            status     = $status
-            runner     = $script:runnerName
-            start_time = $startTime.ToString("o")
-            end_time   = $endTime.ToString("o")
-            duration   = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
-            error      = $errorMessage
+        # Every field is explicitly scalar.
+        $record = [PSCustomObject]@{
+            run_id      = [string]$script:runId
+            run_attempt = [int]$script:runAttempt
+            task_id     = [string]$TaskId
+            task_name   = [string]$TaskName
+            status      = [string]$status
+            runner      = [string]$script:runnerName
+            start_time  = [string]$startTime.ToString("o")
+            end_time    = [string]$endTime.ToString("o")
+            duration    = [double][Math]::Round(
+                $stopwatch.Elapsed.TotalSeconds, 3
+            )
+            error       = [string]$errorMessage
         }
 
-        Write-Host "$TaskName`: $status | Duration: $($stopwatch.Elapsed.TotalSeconds) seconds"
+        $script:records.Add($record)
+
+        Write-Host "Task: $TaskId"
+        Write-Host "Status: $status"
+        Write-Host "Duration: $($record.duration) seconds"
     }
 }
 
-# TASK 1: Source verification
-Invoke-TelemetryTask -TaskId "source_verification" -TaskName "Source Verification" -Action {
-    if (!(Test-Path "app/main.py")) {
-        throw "Backend source file missing"
+# --------------------------------------------------
+# TASK 1: SOURCE VERIFICATION
+# --------------------------------------------------
+
+Invoke-TelemetryTask `
+    -TaskId "source_verification" `
+    -TaskName "Source Verification" `
+    -Action {
+
+        if (!(Test-Path "app/main.py")) {
+            throw "Backend source file missing"
+        }
+
+        if (!(Test-Path "frontend/package.json")) {
+            throw "Frontend package.json missing"
+        }
+
+        Write-Host "Source files verified"
     }
 
-    if (!(Test-Path "frontend/package.json")) {
-        throw "Frontend package.json missing"
-    }
+# --------------------------------------------------
+# TASK 2: BACKEND BUILD
+# --------------------------------------------------
 
-    Write-Host "Source files verified"
-}
+Invoke-TelemetryTask `
+    -TaskId "backend_build" `
+    -TaskName "Backend Build" `
+    -Action {
 
-# TASK 2: Backend build verification
-Invoke-TelemetryTask -TaskId "backend_build" -TaskName "Backend Build" -Action {
-    python --version
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Python is unavailable"
-    }
-
-    python -m compileall app
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Backend compilation failed"
-    }
-
-    Write-Host "Backend verification passed"
-}
-
-# TASK 3: Frontend build verification
-Invoke-TelemetryTask -TaskId "frontend_build" -TaskName "Frontend Build" -Action {
-    node --version
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Node.js is unavailable"
-    }
-
-    npm --version
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "npm is unavailable"
-    }
-
-    if (!(Test-Path "frontend/node_modules")) {
-        Write-Host "Installing frontend dependencies"
-
-        npm --prefix frontend ci
+        python --version
 
         if ($LASTEXITCODE -ne 0) {
-            throw "Frontend dependency installation failed"
+            throw "Python is unavailable"
         }
+
+        python -m compileall app
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "Backend compilation failed"
+        }
+
+        Write-Host "Backend build verification passed"
     }
 
-    npm --prefix frontend run build
+# --------------------------------------------------
+# TASK 3: FRONTEND BUILD
+# --------------------------------------------------
 
-    if ($LASTEXITCODE -ne 0) {
-        throw "Frontend build failed"
+Invoke-TelemetryTask `
+    -TaskId "frontend_build" `
+    -TaskName "Frontend Build" `
+    -Action {
+
+        node --version
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "Node.js is unavailable"
+        }
+
+        npm --version
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm is unavailable"
+        }
+
+        if (!(Test-Path "frontend/node_modules")) {
+
+            Write-Host "Installing frontend dependencies"
+
+            npm --prefix frontend ci
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "Frontend dependency installation failed"
+            }
+        }
+
+        npm --prefix frontend run build
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "Frontend build failed"
+        }
+
+        Write-Host "Frontend build verification passed"
     }
 
-    Write-Host "Frontend build passed"
-}
+# --------------------------------------------------
+# TASK 4: BACKEND HEALTH CHECK
+# --------------------------------------------------
 
-# TASK 4: Backend health check
-Invoke-TelemetryTask -TaskId "backend_health" -TaskName "Backend Health Check" -Action {
-    $response = Invoke-RestMethod `
-        -Uri "http://127.0.0.1:8000/health" `
-        -Method Get
+Invoke-TelemetryTask `
+    -TaskId "backend_health" `
+    -TaskName "Backend Health Check" `
+    -Action {
 
-    if ($response.status -ne "healthy") {
-        throw "Backend health check failed"
+        $response = Invoke-RestMethod `
+            -Uri "http://127.0.0.1:8000/health" `
+            -Method Get `
+            -ErrorAction Stop
+
+        if ($response.status -ne "healthy") {
+            throw "Backend health check failed"
+        }
+
+        Write-Host "Backend health check passed"
     }
 
-    Write-Host "Backend health check passed"
+# --------------------------------------------------
+# SAVE TELEMETRY AS A JSON ARRAY
+# --------------------------------------------------
+
+$outputDirectory = $env:RUNNER_TEMP
+
+if ([string]::IsNullOrWhiteSpace($outputDirectory)) {
+    $outputDirectory = $env:TEMP
 }
 
-# Save telemetry even if one or more tasks failed
-$outputDirectory = if ($env:RUNNER_TEMP) {
-    $env:RUNNER_TEMP
-} else {
-    $env:TEMP
+if ([string]::IsNullOrWhiteSpace($outputDirectory)) {
+    throw "No temporary output directory available"
 }
 
-$outputFile = Join-Path $outputDirectory "pipelineiq-step-telemetry-$($script:runId)-$($script:runAttempt).json"
+$fileName = "pipelineiq-step-telemetry-$($script:runId)-$($script:runAttempt).json"
 
-$script:records |
-    ConvertTo-Json -Depth 6 |
-    Set-Content -Path $outputFile -Encoding UTF8
+$outputFile = Join-Path $outputDirectory $fileName
+
+# Convert the complete collection to a JSON array.
+$json = ConvertTo-Json `
+    -InputObject ([object[]]$script:records.ToArray()) `
+    -Depth 6
+
+Set-Content -Path $outputFile -Value $json -Encoding UTF8
 
 Write-Host ""
-Write-Host "Telemetry saved to: $outputFile"
-Write-Host "Tasks recorded: $($script:records.Count)"
+Write-Host "======================================"
+Write-Host "PIPELINEIQ TELEMETRY SUMMARY"
+Write-Host "======================================"
 
-$failedTasks = @($script:records | Where-Object { $_.status -ne "success" })
+Write-Host "Run ID: $($script:runId)"
+Write-Host "Run Attempt: $($script:runAttempt)"
+Write-Host "Total Records: $($script:records.Count)"
+Write-Host "Output File: $outputFile"
+
+foreach ($record in $script:records) {
+    Write-Host "$($record.task_id) | $($record.status) | $($record.duration)s"
+}
+
+# Verify exactly four records were generated.
+if ($script:records.Count -ne 4) {
+    throw "Expected 4 telemetry records, found $($script:records.Count)"
+}
+
+$failedTasks = @(
+    $script:records | Where-Object { $_.status -ne "success" }
+)
 
 if ($failedTasks.Count -gt 0) {
-    Write-Host "One or more tasks failed."
+    Write-Host "One or more instrumented tasks failed."
     exit 1
 }
 
-Write-Host "All instrumented tasks completed successfully."
+Write-Host "All four instrumented tasks completed successfully."

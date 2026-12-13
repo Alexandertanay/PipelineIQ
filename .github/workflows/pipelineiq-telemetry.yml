@@ -13,7 +13,6 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
 
     steps:
-
       # STEP 1: Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -25,9 +24,9 @@ jobs:
         run: |
           $start = [DateTimeOffset]::UtcNow.ToString("o")
           "start_time=$start" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Pipeline started at $start"
+          Write-Host "Pipeline started: $start"
 
-      # STEP 3: Execute instrumented pipeline
+      # STEP 3: Run instrumented pipeline
       - name: Run Instrumented Pipeline
         shell: powershell
         env:
@@ -45,70 +44,74 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-
-          # Read GitHub metadata
           $runId = [string]$env:RUN_ID
           $attemptNumber = [int]$env:RUN_ATTEMPT
 
-          Write-Host "GitHub Run ID: $runId"
-          Write-Host "Run Attempt: $attemptNumber"
-
-          # Locate telemetry JSON file
           $fileName = "pipelineiq-step-telemetry-$runId-$attemptNumber.json"
           $telemetryFile = Join-Path $env:RUNNER_TEMP $fileName
 
-          Write-Host "Looking for: $telemetryFile"
+          Write-Host "Telemetry file: $telemetryFile"
 
           if (!(Test-Path $telemetryFile)) {
-              throw "Telemetry file not found: $telemetryFile"
+            throw "Telemetry file not found: $telemetryFile"
           }
 
-          # Read JSON records
-          $records = @(Get-Content $telemetryFile -Raw | ConvertFrom-Json)
+          $jsonContent = Get-Content $telemetryFile -Raw
+          $records = @(ConvertFrom-Json -InputObject $jsonContent)
 
-          Write-Host "Total records found: $($records.Count)"
+          Write-Host "Records found: $($records.Count)"
 
-          if ($records.Count -eq 0) {
-              throw "No task telemetry records found."
+          if ($records.Count -ne 4) {
+            throw "Expected four task records, found $($records.Count)"
           }
 
-          # Upload each task record
           foreach ($record in $records) {
 
-              $payload = @{
-                  run_id = $runId
-                  run_attempt = $attemptNumber
-                  task_id = [string]$record.task_id
-                  task_name = [string]$record.task_name
-                  status = [string]$record.status
-                  runner = [string]$record.runner
-                  start_time = [string]$record.start_time
-                  end_time = [string]$record.end_time
-                  duration = [double]$record.duration
-              }
+            if ($record.duration -is [array]) {
+              throw "Invalid duration array for task $($record.task_id)"
+            }
 
-              $json = $payload | ConvertTo-Json -Depth 5
+            $durationValue = 0.0
 
-              Write-Host "Uploading task: $($record.task_id)"
+            $parsed = [double]::TryParse(
+              [string]$record.duration,
+              [System.Globalization.NumberStyles]::Float,
+              [System.Globalization.CultureInfo]::InvariantCulture,
+              [ref]$durationValue
+            )
 
-              try {
-                  $response = Invoke-RestMethod `
-                      -Uri "http://127.0.0.1:8000/api/v1/telemetry/steps/" `
-                      -Method Post `
-                      -ContentType "application/json" `
-                      -Body $json `
-                      -ErrorAction Stop
+            if (!$parsed) {
+              throw "Invalid duration for task $($record.task_id)"
+            }
 
-                  Write-Host "Uploaded successfully: $($record.task_id)"
-                  $response | ConvertTo-Json -Depth 5
-              }
-              catch {
-                  Write-Error "Failed to upload $($record.task_id): $_"
-                  throw
-              }
+            $payload = @{
+              run_id = $runId
+              run_attempt = $attemptNumber
+              task_id = [string]$record.task_id
+              task_name = [string]$record.task_name
+              status = [string]$record.status
+              runner = [string]$record.runner
+              start_time = [string]$record.start_time
+              end_time = [string]$record.end_time
+              duration = $durationValue
+            }
+
+            $body = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
+
+            Write-Host "Uploading: $($record.task_id)"
+            Write-Host "Duration: $durationValue seconds"
+
+            Invoke-RestMethod `
+              -Uri "http://127.0.0.1:8000/api/v1/telemetry/steps/" `
+              -Method Post `
+              -ContentType "application/json" `
+              -Body $body `
+              -ErrorAction Stop
+
+            Write-Host "Successfully uploaded: $($record.task_id)"
           }
 
-          Write-Host "All task-level telemetry uploaded successfully."
+          Write-Host "All four task telemetry records uploaded."
 
       # STEP 5: Upload overall job telemetry
       - name: Send Job-Level Telemetry
@@ -119,49 +122,42 @@ jobs:
           PIPELINE_START: ${{ steps.timing.outputs.start_time }}
           RUNNER_NAME: ${{ runner.name }}
         run: |
-
           $end = [DateTimeOffset]::UtcNow
 
           if ($env:PIPELINE_START) {
-              $start = [DateTimeOffset]::Parse($env:PIPELINE_START)
-          }
-          else {
-              $start = $end
+            $start = [DateTimeOffset]::Parse($env:PIPELINE_START)
+          } else {
+            $start = $end
           }
 
           $duration = [Math]::Max(
-              0,
-              ($end - $start).TotalSeconds
+            0,
+            ($end - $start).TotalSeconds
           )
 
           $payload = @{
-              job_name = "PipelineIQ Demo Pipeline"
-              platform = "github-actions"
-              status = $env:JOB_STATUS
-              runner = $env:RUNNER_NAME
-              start_time = $start.ToString("o")
-              end_time = $end.ToString("o")
-              duration = [double]$duration
-              queue_time = 0.0
-              cache_hit = $false
+            job_name = "PipelineIQ Demo Pipeline"
+            platform = "github-actions"
+            status = $env:JOB_STATUS
+            runner = $env:RUNNER_NAME
+            start_time = $start.ToString("o")
+            end_time = $end.ToString("o")
+            duration = [double]$duration
+            queue_time = 0.0
+            cache_hit = $false
           }
 
-          $json = $payload | ConvertTo-Json -Depth 5
+          $body = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
 
-          try {
-              Invoke-RestMethod `
-                  -Uri "http://127.0.0.1:8000/api/v1/telemetry/jobs" `
-                  -Method Post `
-                  -ContentType "application/json" `
-                  -Body $json `
-                  -ErrorAction Stop
+          Invoke-RestMethod `
+            -Uri "http://127.0.0.1:8000/api/v1/telemetry/jobs" `
+            -Method Post `
+            -ContentType "application/json" `
+            -Body $body `
+            -ErrorAction Stop
 
-              Write-Host "Job telemetry uploaded successfully."
-          }
-          catch {
-              Write-Error "Job telemetry upload failed: $_"
-              throw
-          }
+          Write-Host "Job telemetry uploaded successfully."
+
 
 
 
