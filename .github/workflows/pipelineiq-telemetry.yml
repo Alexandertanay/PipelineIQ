@@ -13,9 +13,11 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Record pipeline start
       - name: Record Pipeline Start
         id: timing
         shell: powershell
@@ -24,22 +26,28 @@ jobs:
           "start_time=$start" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Pipeline started at $start"
 
+      # 3. Execute instrumented task groups
       - name: Run Instrumented Pipeline
         shell: powershell
         env:
           RUNNER_NAME: ${{ runner.name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           .\scripts\run-instrumented-pipeline.ps1
 
+      # 4. Upload task-level telemetry
       - name: Upload Task-Level Telemetry
         if: always()
         shell: powershell
         env:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          RUNNER_NAME: ${{ runner.name }}
         run: |
-          $fileName = "pipelineiq-step-telemetry-$($env:RUN_ID)-$($env:RUN_ATTEMPT).json"
+          $runId = [string]$env:RUN_ID
+          $attemptNumber = [int]::Parse([string]$env:RUN_ATTEMPT)
+
+          $fileName = "pipelineiq-step-telemetry-$runId-$attemptNumber.json"
           $telemetryFile = Join-Path $env:RUNNER_TEMP $fileName
 
           if (!(Test-Path $telemetryFile)) {
@@ -49,9 +57,12 @@ jobs:
           $records = @(Get-Content $telemetryFile -Raw | ConvertFrom-Json)
 
           foreach ($record in $records) {
+            $recordRunId = [string]$record.run_id
+            $recordAttempt = [int]::Parse([string]$record.run_attempt)
+
             $payload = @{
-              run_id = [string]$record.run_id
-              run_attempt = [int]$record.run_attempt
+              run_id = $recordRunId
+              run_attempt = $recordAttempt
               task_id = [string]$record.task_id
               task_name = [string]$record.task_name
               status = [string]$record.status
@@ -63,6 +74,9 @@ jobs:
 
             $json = $payload | ConvertTo-Json -Depth 5
 
+            Write-Host "Uploading task: $($record.task_id)"
+            Write-Host "Run attempt: $recordAttempt"
+
             Invoke-RestMethod `
               -Uri "http://127.0.0.1:8000/api/v1/telemetry/steps/" `
               -Method Post `
@@ -70,11 +84,12 @@ jobs:
               -Body $json `
               -ErrorAction Stop
 
-            Write-Host "Uploaded telemetry for task: $($record.task_id)"
+            Write-Host "Successfully uploaded: $($record.task_id)"
           }
 
           Write-Host "Task-level telemetry upload completed."
 
+      # 5. Upload overall job telemetry
       - name: Send Job-Level Telemetry
         if: always()
         shell: powershell
@@ -121,4 +136,5 @@ jobs:
             Write-Error "Job telemetry upload failed: $_"
             throw
           }
+
 
